@@ -1,0 +1,4 @@
+cycle_index,time_s,ttc_total_wcrb,no_ttc_total_wcrb
+0,0,0.8,1.0
+1,0.1,0.9,1.1
+2,0.2,0.95,1.1

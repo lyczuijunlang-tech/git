@@ -1,0 +1,5 @@
+__pycache__/
+web/frontend/node_modules/
+web/frontend/dist/
+web/target/
+*.pdf

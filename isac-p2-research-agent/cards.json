@@ -1,0 +1,66 @@
+[
+  {
+    "id": "li-v2v",
+    "kind": "paper",
+    "title": "Distributed ISAC Resource Allocation for V2V Detection and Tracking",
+    "source": "https://eprints.gla.ac.uk/387620/4/387620.pdf#page=1",
+    "scope": "作者接收稿，第 1 页摘要",
+    "fields": {
+      "场景": "分布式 V2V，分别处理通信、未联网车辆检测及联网车辆跟踪。",
+      "设计变量": "功率和带宽。",
+      "感知指标": "检测采用虚警约束，跟踪采用基于 EKF 的后验 CRB（PCRB）。",
+      "求解": "车辆端先满足检测，再用 BCD 处理跟踪资源。网络端用带宽价格协调。"
+    }
+  },
+  {
+    "id": "xiong-crb-rate",
+    "kind": "paper",
+    "title": "On the Fundamental Tradeoff of Integrated Sensing and Communications Under Gaussian Channels",
+    "source": "https://arxiv.org/abs/2204.06938v8",
+    "scope": "作者稿 v8 摘要",
+    "fields": {
+      "场景": "点对点向量高斯信道和统一通感波形。",
+      "设计变量": "从信号分布和信道角度分析通感权衡。",
+      "感知指标": "CRB–rate 区域。",
+      "求解": "刻画区域角点并推导内外界。"
+    }
+  },
+  {
+    "id": "yuan-beam",
+    "kind": "paper",
+    "title": "Bayesian Predictive Beamforming for Vehicular Networks",
+    "source": "https://arxiv.org/abs/2005.07698v1",
+    "scope": "作者稿 v1 摘要",
+    "fields": {
+      "场景": "路侧单元通过雷达回波估计和预测车辆运动。",
+      "设计变量": "依据预测角度设计通信波束。",
+      "感知指标": "摘要报告估计与通信性能。",
+      "求解": "因子图消息传递近似 MAP 估计。"
+    }
+  },
+  {
+    "id": "sumo-traci",
+    "kind": "code",
+    "title": "Eclipse SUMO / TraCI",
+    "source": "https://github.com/eclipse-sumo/sumo/blob/main/docs/web/docs/TraCI/index.md",
+    "scope": "官方 GitHub 文档",
+    "fields": {
+      "场景": "读取运行中的 SUMO 仿真对象状态。",
+      "实现": "TraCI 通过客户端/服务器接口读取和控制仿真。"
+    }
+  },
+  {
+    "id": "p2-model",
+    "kind": "project",
+    "title": "第三阶段 P2 的资源优化口径",
+    "source": "第三阶段P2最终版/实验/README.md",
+    "scope": "项目说明，论文公式实现与 P2 AO 小节",
+    "fields": {
+      "场景": "SUMO 单 ego，固定四目标，每周期由位置和径向闭合速度得到 TTC 权重。",
+      "设计变量": "P2 为总感知时间 Ts 与感知功率 Ps，P1 为各目标的驻留时间。",
+      "感知指标": "基于 LFM 回波的 FIM/CRB，按 TTC 加权得到 wCRB。",
+      "求解": "每个可行的资源候选调用 P1，以其最优值评价 P2。P2 交替更新 Ts 和 Ps，并检查通信 QoS、能量和峰值功率约束。",
+      "证据边界": "该快照的 Fig. 8(a) 是两种驻留分配的 wCRB 比较。wCRB 是下界型指标，不能直接替代跟踪 RMSE。"
+    }
+  }
+]
