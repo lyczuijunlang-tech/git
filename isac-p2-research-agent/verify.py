@@ -31,6 +31,10 @@ if __name__ == "__main__":
     sample = call(base, "Fig. 8(a)", demo=True, start=1, end=1)["audits"]["8a"]
     assert sample["cycles"] == 1 and sample["mean_ttc_wcrb"] == .9
     assert "缺少" in call(base,"五方案 Fig. 8(a)")["audits"]["版本"]["message"]
+    for subfigure in ("b", "c"):
+        assert set(call(base, f"Fig. 8({subfigure})")["audits"]) == {f"8{subfigure}"}
+    assert set(call(base, "图 8")["audits"]) == {"图号"}
+    assert set(call(base, "请复算实验", mode="audit")["audits"]) == {"图号"}
     assert len(call(base,"Fig. 7")["audits"]["7"]["scenarios"]) == 3
     summary = {}
     for method in ("keyword","hybrid"):

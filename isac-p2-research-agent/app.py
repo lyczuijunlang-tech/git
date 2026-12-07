@@ -145,15 +145,21 @@ def research(state):
                 project_ref=project, paper=curated or ("候选原文，需核对该字段" if paper else "当前材料未找到"),
                 paper_ref=paper))
     fig7 = bool(re.search(r"(?:fig\.?\s*|图\s*)7\b", q, re.I))
-    fig8 = bool(re.search(r"(?:fig\.?\s*|图\s*)8", q, re.I))
-    if fig7 or fig8 or p.get("mode") == "audit":
+    fig8_matches = re.findall(r"(?:fig\.?\s*|图\s*)8\s*(?:[（(]\s*([a-z])\s*[）)]|([a-z])\b)?", q, re.I)
+    subfigures = {a or b for a, b in fig8_matches}
+    fig8 = "a" in subfigures
+    if fig7 or fig8_matches or p.get("mode") == "audit":
         result["trace"].append("CSV 实验核验")
         if re.search(r"五方案|5\s*方案|IPIR|正式版", q, re.I):
             result["audits"]["版本"] = {"message":"缺少所请求版本的 CSV，当前挂载为 40 s 两方案阶段版。"}
         else:
             folder = Path(__file__).parent / "demo" if p.get("demo") else P2 / "结果"
+            if "" in subfigures or (not fig7 and not fig8_matches):
+                result["audits"]["图号"] = {"message":"请明确选择 Fig. 7 或 Fig. 8(a)。"}
+            for panel in sorted(subfigures - {"", "a"}):
+                result["audits"][f"8{panel}"] = {"message":f"Fig. 8({panel}) 尚无对应的核验工具。"}
             for figure, run in (("7", audit_fig7), ("8a", lambda f: audit_fig8(f, int(p.get("start") or 0), int(p["end"]) if p.get("end") not in ("",None) else None))):
-                if (figure=="7" and fig7) or (figure=="8a" and (fig8 or not fig7)):
+                if (figure=="7" and fig7) or (figure=="8a" and fig8):
                     try:
                         data = run(folder)
                         data.update(version="synthetic-demo" if p.get("demo") else VERSION, figure=figure,
