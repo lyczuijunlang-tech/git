@@ -18,17 +18,18 @@ public class Web {
 
     public static void main(String[] args) { SpringApplication.run(Web.class, args); }
 
-    @RequestMapping(value={"/api/health","/api/papers","/api/research","/api/paper/{id:[a-f0-9]{64}}"}, method={RequestMethod.GET,RequestMethod.POST})
+    @RequestMapping(value={"/api/health","/api/models","/api/directions","/api/plan","/api/papers","/api/research","/api/paper/{id:[a-f0-9]{64}}","/api/directions/{topic:[a-f0-9]{32}}/files/{file:[a-f0-9]{64}}"}, method={RequestMethod.GET,RequestMethod.POST})
     ResponseEntity<byte[]> forward(HttpServletRequest incoming) throws IOException {
         byte[] body = incoming.getInputStream().readNBytes(MAX+1);
         if (body.length > MAX) return ResponseEntity.status(413).build();
         var request = HttpRequest.newBuilder(URI.create("http://agent:8000"+incoming.getRequestURI().substring(4)))
-            .timeout(Duration.ofSeconds(90)).header("Content-Type","application/json")
+            .timeout(Duration.ofSeconds(180)).header("Content-Type","application/json")
             .method(incoming.getMethod(), body.length == 0 ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body)).build();
         try {
             var response = client.send(request,HttpResponse.BodyHandlers.ofByteArray());
             return ResponseEntity.status(response.statusCode())
                 .header("Content-Type",response.headers().firstValue("Content-Type").orElse("application/json"))
+                .header("X-Content-Type-Options","nosniff")
                 .body(response.body());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

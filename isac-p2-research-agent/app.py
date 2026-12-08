@@ -13,6 +13,10 @@ from langgraph.graph import START, END, StateGraph
 from pypdf import PdfReader
 from typing import TypedDict
 from evidence import audit_fig7, audit_fig8, load_cards, rank, tokens
+from discovery import DiscoveryError, model_ids
+from directions import direction_documents, paper_pdf, workspaces
+from p2_evidence import LI_ACCEPTED_SHA256, li_body_fields, project_evidences
+from planning import plan
 
 DATA = Path(os.environ.get("INDEX_DIR", "/index"))
 P2 = Path(os.environ.get("P2_DIR", "/p2"))
@@ -115,7 +119,8 @@ def research(state):
     q = str(p.get("question", "")).strip()
     if not q:
         raise ValueError("请填写研究问题")
-    docs = chunks(p.get("paper"))
+    direction = p.get("direction")
+    docs = direction_documents(direction, p.get("doi")) if direction else chunks(p.get("paper"))
     result = dict(version=VERSION, question=q, trace=["文献检索"], evidence={}, comparison=[], audits={})
     def cite(doc):
         key = doc.metadata["id"]
@@ -124,29 +129,44 @@ def research(state):
     for doc in retrieve(q, docs, p.get("method") != "keyword"):
         cite(doc)
     result["catalog"] = [{k:c[k] for k in ("title","source","scope")} for c in rank(q, load_cards(), 3)]
-    compare = p.get("mode") == "compare" or any(x in q for x in ("对比","对照","区别","分别","分层"))
+    comparing = any(x in q for x in ("对比","比较","对照","区别","分别","分层"))
+    compare = p.get("mode") == "compare" or (comparing and (not direction or "p2" in q.casefold()))
     if compare:
         result["trace"].extend(["P2 模型定位", "逐字段补充检索"])
-        li_page = next((d for d in docs if LI_TITLE in d.metadata["title"].casefold()
+        li_page = next((d for d in docs if (d.metadata.get("sha256") == LI_ACCEPTED_SHA256 or
+                        LI_ACCEPTED_SHA256 in (d.metadata.get("url") or "")) and LI_TITLE in d.metadata["title"].casefold()
                         and d.metadata["page"] == 1 and "false-alarm" in d.page_content.casefold()
                         and "bandwidth" in d.page_content.casefold() and "pcrb" in d.page_content.casefold()), None)
-        for label,(query, conclusion, line) in FIELDS.items():
-            path = P2 / "实验/model.py"
-            project = None
-            if path.is_file():
-                lines = path.read_text(encoding="utf-8-sig").splitlines()
-                project = cite(Document(page_content="\n".join(lines[line-1:line+13]), metadata=dict(
-                    id=f"p2-{line}", title=f"实验/model.py:{line}", scope=VERSION,
-                    sha256=hashlib.sha256(path.read_bytes()).hexdigest())))
-            hits = retrieve(query, docs)
-            curated = LI_ABSTRACT.get(label) if li_page is not None else None
-            paper = cite(li_page) if curated else (cite(hits[0]) if hits and label != "风险建模" else None)
+        project_docs = project_evidences(P2 / "实验/model.py", VERSION)
+        body = li_body_fields(docs)
+        for label,(query, conclusion, _) in FIELDS.items():
+            project = cite(project_docs[label]) if label in project_docs else None
+            if label in body:
+                curated, evidence = body[label]
+                paper = cite(evidence)
+            else:
+                hits = retrieve(query, docs)
+                curated = LI_ABSTRACT.get(label) if li_page is not None and label not in ("优化变量","目标函数","约束") else None
+                paper = cite(li_page) if curated else (cite(hits[0]) if hits and label != "风险建模" else None)
             result["comparison"].append(dict(field=label, project=conclusion if project else "当前材料未找到",
                 project_ref=project, paper=curated or ("候选原文，需核对该字段" if paper else "当前材料未找到"),
                 paper_ref=paper))
+    if direction and comparing and not compare:
+        groups = {}
+        for doc in docs:
+            if doc.metadata.get("kind") == "local_pdf":
+                groups.setdefault(doc.metadata.get("sha256"), []).append(doc)
+        result["literature"] = []
+        for group in list(groups.values())[:8]:
+            entries = []
+            for label, (query, _, _) in FIELDS.items():
+                hits = retrieve(query + " " + q, group)
+                entries.append({"field": label, "ref": cite(hits[0]) if hits else None,
+                                "status": "候选原文，待核实" if hits else "当前材料未找到"})
+            result["literature"].append({"title":group[0].metadata["title"],"fields":entries})
     fig7 = bool(re.search(r"(?:fig\.?\s*|图\s*)7\b", q, re.I))
     fig8_matches = re.findall(r"(?:fig\.?\s*|图\s*)8\s*(?:[（(]\s*([a-z])\s*[）)]|([a-z])\b)?", q, re.I)
-    subfigures = {a or b for a, b in fig8_matches}
+    subfigures = {(a or b).lower() for a, b in fig8_matches}
     fig8 = "a" in subfigures
     if fig7 or fig8_matches or p.get("mode") == "audit":
         result["trace"].append("CSV 实验核验")
@@ -164,6 +184,8 @@ def research(state):
                         data = run(folder)
                         data.update(version="synthetic-demo" if p.get("demo") else VERSION, figure=figure,
                             sha256=hashlib.sha256((folder/data["source"]).read_bytes()).hexdigest())
+                        if figure == "8a":
+                            data["relative_reduction_formula"] = "100 × (mean_no_ttc_wcrb − mean_ttc_wcrb) / mean_no_ttc_wcrb"
                         result["audits"][figure] = data
                     except (OSError, ValueError, TypeError) as e:
                         result["audits"][figure] = {"message": str(e)}
@@ -178,9 +200,16 @@ def finalize(state):
         for key in ("project_ref","paper_ref"):
             if row[key] and row[key] not in r["evidence"]:
                 raise ValueError("引用失效")
+    for paper in r.get("literature",[]):
+        for row in paper["fields"]:
+            if row["ref"] and row["ref"] not in r["evidence"]:
+                raise ValueError("引用失效")
     r["trace"].append("引用 ID 核对")
     report = [f"# ISAC P2 研究核验", f"版本 {r['version']}", r["question"], r["conclusion"]]
     report.extend(f"- {x['field']} · P2 {x['project']} [{x['project_ref'] or '—'}] · 论文 {x['paper']} [{x['paper_ref'] or '—'}]" for x in r["comparison"])
+    for paper in r.get("literature",[]):
+        report.append(f"## {paper['title']}")
+        report.extend(f"- {x['field']} · {x['status']} [{x['ref'] or '—'}]" for x in paper["fields"])
     report += ["## 实验核验", "```json", json.dumps(r["audits"],ensure_ascii=False,indent=2), "```", "## 证据"]
     for key, e in r["evidence"].items():
         report.append(f"- [{key}] {e['title']} {e.get('url','')}\n  {e['text']}")
@@ -202,6 +231,7 @@ class Handler(BaseHTTPRequestHandler):
         body = obj if isinstance(obj,bytes) else json.dumps(obj,ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type",media)
+        self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("Content-Length",str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -215,6 +245,9 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 row = db.execute("SELECT pdf FROM papers WHERE id=?", (self.path.rsplit("/",1)[1],)).fetchone()
             self.reply(row[0], media="application/pdf") if row else self.reply({"message":"文件不存在"},404)
+        elif match := re.fullmatch(r"/directions/([a-f0-9]{32})/files/([a-f0-9]{64})",self.path):
+            blob = paper_pdf(*match.groups())
+            self.reply(blob, media="application/pdf") if blob else self.reply({"message":"文件不存在"},404)
         else:
             self.reply({"message":"接口不存在"},404)
 
@@ -224,7 +257,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"message":"请求为空或过大"},413)
         try:
             p = json.loads(self.rfile.read(size))
-            if self.path == "/papers":
+            if self.path in ("/models", "/directions", "/plan"):
+                try:
+                    func = {"/models": model_ids, "/directions": workspaces, "/plan": plan}[self.path]
+                    self.reply(func(p))
+                except DiscoveryError as error:
+                    self.reply({"message": str(error)}, 400)
+                except Exception:
+                    self.reply({"message": "模型或论文服务响应异常，请检查配置后重试。"}, 502)
+            elif self.path == "/papers":
                 self.reply(ingest(p))
             elif self.path == "/research":
                 self.reply(GRAPH.invoke({"request":p})["result"])

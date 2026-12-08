@@ -1,6 +1,10 @@
 *
 !requirements.txt
 !app.py
+!discovery.py
+!directions.py
+!p2_evidence.py
+!planning.py
 !evidence.py
 !cards.json
 !demo/
