@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 from discovery import DiscoveryError, credentials, request_json, search_works
-from evidence import rank
+from evidence import pdf_title, rank
 
 
 @contextmanager
@@ -29,7 +29,7 @@ def db():
         );
         """)
         migrations = {
-            "topics": {"constraints": "TEXT NOT NULL DEFAULT '[]'"},
+            "topics": {"constraints": "TEXT NOT NULL DEFAULT '[]'", "field": "TEXT NOT NULL DEFAULT '跨学科'"},
             "files": {"doi": "TEXT", "title": "TEXT", "scope": "TEXT", "pdf": "BLOB"},
         }
         if any(set(columns) - {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -68,9 +68,24 @@ def normalize_doi(value):
     return doi
 
 
+def normalize_paper_id(value):
+    if isinstance(value,str):
+        identifier = value.strip().casefold()
+        if re.fullmatch(r"pmid:\d{1,12}|pmcid:pmc\d{1,12}",identifier):
+            return identifier
+    return normalize_doi(value)
+
+
 def paper_metadata(p):
-    if not isinstance(p, dict) or not (doi := normalize_doi(p.get("doi"))):
-        raise DiscoveryError("收藏论文需要 DOI。")
+    if not isinstance(p,dict) or not (paper_id := normalize_paper_id(p.get("doi") or p.get("paper_id"))):
+        raise DiscoveryError("收藏论文需要 DOI、PMID 或 PMCID。")
+    doi = paper_id if paper_id.startswith("10.") else None
+    if doi:
+        url = "https://doi.org/" + quote(doi,safe="/")
+    elif paper_id.startswith("pmid:"):
+        url = "https://pubmed.ncbi.nlm.nih.gov/" + paper_id.split(":")[1] + "/"
+    else:
+        url = "https://europepmc.org/articles/" + paper_id.split(":")[1].upper()
     year = p.get("year")
     if year in (None, ""):
         year = None
@@ -78,31 +93,34 @@ def paper_metadata(p):
         raise DiscoveryError("出版年份格式无效。")
     else:
         year = int(year)
-    return {"doi": doi, "title": clean(p.get("title"), 1500),
+    oa_url = p.get("oa_url")
+    if not isinstance(oa_url,str) or not re.fullmatch(r"https://europepmc\.org/articles/PMC\d+",oa_url):
+        oa_url = None
+    return {"doi": doi, "paper_id":paper_id, "title": clean(p.get("title"), 1500),
             "authors": clean(p["authors"], 2000) if p.get("authors") else "",
             "venue": clean(p["venue"], 500) if p.get("venue") else "", "year": year,
-            "url": "https://doi.org/" + quote(doi, safe="/")}
+            "url":url,"oa_url":oa_url}
 
 
 def file_detail(topic, name, digest, doi, title, scope, page_count, has_pdf):
-    return {"name": name, "digest": digest, "doi": doi, "title": title or name,
+    return {"name":name,"digest":digest,"paper_id":doi,"doi":doi if doi and doi.startswith("10.") else None,"title":title or name,
             "scope": scope or ("PDF 全文" if name.lower().endswith(".pdf") else "本地文本"),
             "pages": page_count, "url": f"/api/directions/{topic}/files/{digest}" if has_pdf else None}
 
 
 def summary(conn, topic):
-    row = conn.execute("SELECT idea,revision,last,constraints FROM topics WHERE id=?", (topic,)).fetchone()
+    row = conn.execute("SELECT idea,revision,last,constraints,field FROM topics WHERE id=?", (topic,)).fetchone()
     if not row:
         raise DiscoveryError("研究方向不存在。")
     files = [file_detail(topic, *r) for r in conn.execute(
         "SELECT name,digest,doi,title,scope,json_array_length(pages),pdf IS NOT NULL FROM files WHERE topic=? ORDER BY name",
         (topic,))]
-    linked = {f["doi"]: f for f in files if f["doi"]}
-    papers = [dict(json.loads(item), file=linked.get(doi)) for doi,item in conn.execute(
+    linked = {f["paper_id"]: f for f in files if f["paper_id"]}
+    papers = [dict(json.loads(item), paper_id=doi, file=linked.get(doi)) for doi,item in conn.execute(
         "SELECT doi,metadata FROM collected_papers WHERE topic=? ORDER BY rowid", (topic,))]
     history = [{"revision": rev, "note": note, "report": json.loads(report)} for rev,note,report in conn.execute(
         "SELECT revision,note,report FROM history WHERE topic=? ORDER BY revision", (topic,))]
-    return {"id": topic, "idea": row[0], "revision": row[1], "report": json.loads(row[2]),
+    return {"id": topic, "idea": row[0], "revision": row[1], "report": json.loads(row[2]), "field":row[4],
             "constraints": json.loads(row[3]), "files": [f["name"] for f in files],
             "file_details": files, "papers": papers, "history": history, "requests": [r["note"] for r in history]}
 
@@ -110,7 +128,7 @@ def summary(conn, topic):
 def save_paper(conn, topic, data, update=True):
     meta = paper_metadata(data)
     current = conn.execute("SELECT metadata FROM collected_papers WHERE topic=? AND doi=?",
-                           (topic, meta["doi"])).fetchone()
+                           (topic, meta["paper_id"])).fetchone()
     if current:
         old = json.loads(current[0])
         if not update:
@@ -119,16 +137,19 @@ def save_paper(conn, topic, data, update=True):
         if old == meta:
             return False
     conn.execute("INSERT INTO collected_papers VALUES (?,?,?) ON CONFLICT(topic,doi) DO UPDATE SET metadata=excluded.metadata",
-                 (topic, meta["doi"], json.dumps(meta)))
+                 (topic, meta["paper_id"], json.dumps(meta)))
     return True
 
 
 def decode_upload(name, blob):
     suffix = Path(name).suffix.lower()
+    title = ""
     if suffix == ".pdf":
         from pypdf import PdfReader
         try:
-            pages = [(page.extract_text() or "").strip() for page in PdfReader(io.BytesIO(blob)).pages]
+            reader = PdfReader(io.BytesIO(blob))
+            pages = [(page.extract_text() or "").strip() for page in reader.pages]
+            title = pdf_title(reader)
         except Exception as exc:
             raise DiscoveryError("PDF 无法解析，请检查加密状态或重新导出。") from exc
     elif suffix in (".md", ".txt"):
@@ -140,7 +161,7 @@ def decode_upload(name, blob):
         raise DiscoveryError("支持文本型 PDF、UTF-8 Markdown 和 TXT。")
     if not any(s.strip() for s in pages):
         raise DiscoveryError("没有可用文本，扫描 PDF 需要先做 OCR。")
-    return pages, suffix == ".pdf"
+    return pages, suffix == ".pdf", title
 
 
 def save_file(conn, topic, p):
@@ -154,7 +175,7 @@ def save_file(conn, topic, p):
     if not 0 < len(blob) <= 12*1024*1024:
         raise DiscoveryError("文件需在 12 MB 以内。")
     digest = hashlib.sha256(blob).hexdigest()
-    doi = normalize_doi(p.get("doi"))
+    doi = normalize_paper_id(p.get("doi") or p.get("paper_id"))
     title = clean(p["title"], 1500) if p.get("title") else None
     scope = p.get("scope")
     if scope not in (None, "摘要", "PDF 全文", "本地文本"):
@@ -164,7 +185,7 @@ def save_file(conn, topic, p):
     previous = conn.execute("SELECT doi,title,scope FROM files WHERE topic=? AND name=?", (topic,name)).fetchone()
     existing_dois = {existing for existing in (doi, duplicate and duplicate[1], previous and previous[0]) if existing}
     if len(existing_dois) > 1:
-        raise DiscoveryError("该文件名或内容已关联另一 DOI，请另存不同文件。")
+        raise DiscoveryError("该文件名或内容已关联另一篇论文，请另存不同文件。")
     doi = next(iter(existing_dois), None)
     title = title or (duplicate and duplicate[2]) or (previous and previous[1])
     if doi and not title:
@@ -177,9 +198,10 @@ def save_file(conn, topic, p):
             conn.execute("DELETE FROM files WHERE topic=? AND name=?", (topic,name))
             return True
         return False
-    pages, is_pdf = decode_upload(name, blob)
+    pages, is_pdf, extracted_title = decode_upload(name, blob)
+    title = title or extracted_title or None
     if doi:
-        save_paper(conn, topic, {"doi": doi, "title": title or name}, update=False)
+        save_paper(conn, topic, {"paper_id":doi, "title":title or name}, update=False)
         conn.execute("DELETE FROM files WHERE topic=? AND doi=?", (topic,doi))
     if duplicate and duplicate[0] != name:
         conn.execute("DELETE FROM files WHERE topic=? AND name=?", (topic,name))
@@ -193,19 +215,25 @@ def workspaces(p):
     with db() as conn:
         action = p.get("action")
         if action == "list":
-            return {"items": [{"id": r[0], "idea": r[1]} for r in conn.execute("SELECT id,idea FROM topics ORDER BY rowid DESC")]}
+            return {"items": [{"id": r[0], "idea": r[1], "field": r[2]} for r in conn.execute("SELECT id,idea,field FROM topics ORDER BY rowid DESC")]}
         if action == "create":
             topic = uuid.uuid4().hex
-            conn.execute("INSERT INTO topics(id,idea,revision,last) VALUES (?,?,0,'null')", (topic, clean(p.get("idea"), 5000)))
+            conn.execute("INSERT INTO topics(id,idea,revision,last,field) VALUES (?,?,0,'null',?)",
+                         (topic, clean(p.get("idea"), 5000), clean(p.get("field") or "跨学科",120)))
             return summary(conn, topic)
         topic = clean(p.get("id"), 64)
-        if action in ("save_paper", "upload"):
+        if action in ("save_paper", "upload", "set_field"):
             conn.execute("BEGIN IMMEDIATE")
         info = summary(conn, topic)
         if action == "get":
             return info
         if action == "save_paper":
             changed = save_paper(conn, topic, p.get("paper"))
+        elif action == "set_field":
+            field = clean(p.get("field"),120)
+            changed = field != info["field"]
+            if changed:
+                conn.execute("UPDATE topics SET field=? WHERE id=?", (field,topic))
         elif action == "upload":
             changed = save_file(conn, topic, p)
         else:
@@ -220,7 +248,7 @@ def document_chunks(conn, topic, doi=None):
     params = (topic,)
     if doi:
         sql += " AND doi=?"
-        params += (normalize_doi(doi),)
+        params += (normalize_paper_id(doi),)
     for name,digest,paper_doi,title,scope,has_pdf,encoded in conn.execute(sql + " ORDER BY name", params):
         pages = json.loads(encoded)
         detail = file_detail(topic, name, digest, paper_doi, title, scope, len(pages), has_pdf)
@@ -231,7 +259,7 @@ def document_chunks(conn, topic, doi=None):
                 url = f"{detail['url']}#page={page}" if detail["url"] else None
                 yield content[max(i-160,0):i+1000], {
                     "id": f"dir-{digest}-{page}-{i}", "title": detail["title"], "file": name,
-                    "page": page, "url": url, "scope": detail["scope"], "doi": paper_doi,
+                    "page":page,"url":url,"scope":detail["scope"],"doi":detail["doi"],"paper_id":paper_doi,
                     "sha256": digest, "kind": "local_pdf" if name.lower().endswith(".pdf") else "local_note",
                 }
 

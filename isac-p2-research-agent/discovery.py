@@ -15,7 +15,7 @@ class DiscoveryError(ValueError):
     pass
 
 
-TRUSTED_HOSTS = {"api.crossref.org", "zenodo.org", "raw.githubusercontent.com", "api.deepseek.com", "api.openai.com"}
+TRUSTED_HOSTS = {"api.crossref.org", "www.ebi.ac.uk", "zenodo.org", "raw.githubusercontent.com", "api.deepseek.com", "api.openai.com"}
 TRUSTED_HOSTS.update(name.strip().lower() for name in os.environ.get("TRUSTED_API_HOSTS","").split(",") if name.strip())
 TUN_RANGE = ipaddress.ip_network("198.18.0.0/15")
 
@@ -130,18 +130,19 @@ def model_ids(p):
     return {"models": list(dict.fromkeys(ids))}
 
 
-def search_works(queries, years=None):
+def search_works(queries, years=None, journal_only=False):
     works = {}
     errors = []
     for query in queries:
         params = {"query.bibliographic": query, "rows": 10,
-                  "select": "DOI,title,author,published,container-title"}
+                  "select": "DOI,title,author,published,container-title,type"}
+        filters = ["type:journal-article"] if journal_only else []
         if years:
-            filters = [f"{key}-pub-date:{value:04d}-{suffix}"
+            filters += [f"{key}-pub-date:{value:04d}-{suffix}"
                        for key, value, suffix in zip(("from", "until"), years, ("01-01", "12-31"))
                        if value is not None]
-            if filters:
-                params["filter"] = ",".join(filters)
+        if filters:
+            params["filter"] = ",".join(filters)
         try:
             data = request_json("https://api.crossref.org", "/works?" + urlencode(params))
             items = data["message"]["items"]
@@ -160,11 +161,58 @@ def search_works(queries, years=None):
                 "year": (item.get("published", {}).get("date-parts") or [[None]])[0][0],
                 "venue": (item.get("container-title") or [""])[0],
                 "url": "https://doi.org/" + quote(doi, safe="/"), "score": 0,
+                "sources": ["Crossref"], "type":item.get("type",""),
             })
             row["score"] += 1 / (60 + position)
     if len(errors) == len(queries):
         raise DiscoveryError("Crossref 检索失败，请稍后重试。")
     return {"papers": sorted(works.values(), key=lambda r: -r["score"])[:12],
             "partial": bool(errors), "queries": queries}
+
+
+def search_europe_pmc(queries, years=None, journal_only=False):
+    works = {}
+    failures = 0
+    for terms in queries:
+        query = terms
+        if years and any(value is not None for value in years):
+            low, high = years
+            query = f"({query}) AND FIRST_PDATE:[{low or 1000}-01-01 TO {high or 9999}-12-31]"
+        if journal_only:
+            query = f"({query}) AND SRC:MED"
+        params = urlencode({"query":query,"format":"json","resultType":"lite","pageSize":8})
+        try:
+            rows = request_json("https://www.ebi.ac.uk", "/europepmc/webservices/rest/search?" + params)["resultList"]["result"]
+        except (DiscoveryError, KeyError, TypeError):
+            failures += 1
+            continue
+        for index, item in enumerate(rows, 1):
+            source, ident = item.get("source",""), str(item.get("id",""))
+            if not re.fullmatch(r"[A-Z]{2,5}",source) or not re.fullmatch(r"[\w.-]{1,64}",ident) or not item.get("title"):
+                continue
+            doi = str(item.get("doi") or "").casefold()
+            if not re.fullmatch(r"10\.\d{4,9}/[^\s]+",doi):
+                doi = None
+            year = str(item.get("pubYear") or "")
+            pmc = str(item.get("pmcid") or "")
+            pmid = str(item.get("pmid") or (ident if source=="MED" else ""))
+            paper_id = doi or ("pmid:"+pmid if pmid.isdecimal() else
+                               "pmcid:"+pmc.casefold() if re.fullmatch(r"PMC\d+",pmc) else None)
+            oa_url = ("https://europepmc.org/articles/" + pmc if item.get("isOpenAccess") == "Y"
+                      and re.fullmatch(r"PMC\d+",pmc) else None)
+            page = f"https://europepmc.org/article/{source}/{ident}"
+            detail = works.setdefault(paper_id or page, {
+                "doi":doi,"paper_id":paper_id,"title":item["title"],"authors":item.get("authorString",""),
+                "year":int(year) if year.isdecimal() else None,
+                "venue":item.get("journalTitle") or "",
+                "url": "https://doi.org/" + quote(doi,safe="/") if doi else page,
+                "oa_url":oa_url, "record_url":page, "sources":["Europe PMC"],
+                "type":"posted-content" if source == "PPR" else "",
+                "score":0,
+            })
+            detail["score"] += 1/(60+index)
+    if failures == len(queries):
+        raise DiscoveryError("Europe PMC 检索失败，请稍后重试。")
+    return {"papers":list(works.values()),"partial":bool(failures),"queries":queries}
 
 

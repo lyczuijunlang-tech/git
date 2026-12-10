@@ -12,9 +12,10 @@ from langchain_core.documents import Document
 from langgraph.graph import START, END, StateGraph
 from pypdf import PdfReader
 from typing import TypedDict
-from evidence import audit_fig7, audit_fig8, load_cards, rank, tokens
+from evidence import audit_fig7, audit_fig8, load_cards, pdf_title, rank, tokens
 from discovery import DiscoveryError, model_ids
 from directions import direction_documents, paper_pdf, workspaces
+from expert import review as expert_review
 from p2_evidence import LI_ACCEPTED_SHA256, li_body_fields, project_evidences
 from planning import plan
 
@@ -61,12 +62,17 @@ def ingest(p):
         match = db.execute("SELECT metadata FROM papers WHERE id=?", (digest,)).fetchone()
         if match:
             return dict(id=digest, **json.loads(match[0]))
-        pages = [" ".join((page.extract_text() or "").split()) for page in PdfReader(io.BytesIO(blob)).pages]
+        try:
+            reader = PdfReader(io.BytesIO(blob))
+            pages = [" ".join((page.extract_text() or "").split()) for page in reader.pages]
+            title = pdf_title(reader)
+        except Exception as exc:
+            raise DiscoveryError("PDF 无法读取，请检查加密状态或重新导出。") from exc
         if not any(pages):
             raise ValueError("该 PDF 没有可提取的文字，请先 OCR")
         meta = {k: str(p.get(k, "")).strip()[:500] for k in ("title", "authors", "year", "doi")}
         filename = Path(str(p["filename"])).name
-        meta.update(title=meta["title"] or Path(filename).stem, pages=len(pages), scope="PDF 全文")
+        meta.update(title=meta["title"] or title or Path(filename).stem, pages=len(pages), scope="PDF 全文")
         db.execute("INSERT OR REPLACE INTO papers VALUES (?,?,?,?,?)",
                    (digest, filename, json.dumps(meta), json.dumps(pages), blob))
     return dict(id=digest, **meta)
@@ -120,8 +126,24 @@ def research(state):
     if not q:
         raise ValueError("请填写研究问题")
     direction = p.get("direction")
-    docs = direction_documents(direction, p.get("doi")) if direction else chunks(p.get("paper"))
+    identifier = p.get("doi") or p.get("paper_id")
+    docs = direction_documents(direction,identifier) if direction else chunks(p.get("paper"))
     result = dict(version=VERSION, question=q, trace=["文献检索"], evidence={}, comparison=[], audits={})
+    if p.get("mode") == "expert":
+        if not direction:
+            raise DiscoveryError("请先选择研究方向。")
+        digest = p.get("digest")
+        if digest:
+            docs = [doc for doc in docs if doc.metadata.get("sha256") == digest]
+        workspace = workspaces({"action":"get","id":direction})
+        if not digest and not identifier:
+            distinct = {doc.metadata["sha256"] for doc in docs}
+            if len(distinct) > 1:
+                raise DiscoveryError("请选择一篇论文或一份资料进行评阅。")
+        result["expert"],result["evidence"] = expert_review(p,workspace,docs,q)
+        result.update(version=workspace["field"],trace=["专业评阅","核对原文引用"],catalog=[],
+                      conclusion=result["expert"]["method"])
+        return {"result":result}
     def cite(doc):
         key = doc.metadata["id"]
         result["evidence"][key] = dict(doc.metadata, text=doc.page_content)
@@ -207,6 +229,13 @@ def finalize(state):
     r["trace"].append("引用 ID 核对")
     report = [f"# ISAC P2 研究核验", f"版本 {r['version']}", r["question"], r["conclusion"]]
     report.extend(f"- {x['field']} · P2 {x['project']} [{x['project_ref'] or '—'}] · 论文 {x['paper']} [{x['paper_ref'] or '—'}]" for x in r["comparison"])
+    if review := r.get("expert"):
+        report[0] = "# 专业论文评阅"
+        for item in review["topics"]:
+            report.append(f"- {item['dimension']} · {item['recommendation']} " + " ".join(f"[{ref}]" for ref in item["refs"]))
+        for item in review["observations"]:
+            report.append(f"- {item['dimension']} · {item['judgment']} · {item['suggestion']} [{item['ref']}]")
+        report += review["issues"]
     for paper in r.get("literature",[]):
         report.append(f"## {paper['title']}")
         report.extend(f"- {x['field']} · {x['status']} [{x['ref'] or '—'}]" for x in paper["fields"])

@@ -5,6 +5,7 @@
 !directions.py
 !p2_evidence.py
 !planning.py
+!expert.py
 !evidence.py
 !cards.json
 !demo/

@@ -11,6 +11,12 @@ FIG7 = "fig7_multi_scenario_ao_trace.csv"
 A, B = "ttc_total_wcrb", "no_ttc_total_wcrb"
 
 
+def pdf_title(reader):
+    meta = reader.metadata
+    value = " ".join(str(meta.title or "").split()) if meta else ""
+    return value[:500] if value.casefold() not in {"untitled","unknown","microsoft word"} else ""
+
+
 def tokens(text):
     parts = set(re.findall(r"[a-z0-9]+", text.casefold()))
     for segment in re.findall(r"[\u3400-\u9fff]+", text):
